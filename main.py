@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import hashlib
 import os
 import random
 import re
@@ -42,7 +43,7 @@ from astrbot.core.agent.message import TextPart
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
 PLUGIN_NAME = "astrbot_plugin_fish_home"
-VERSION = "0.2.3"
+VERSION = "0.2.7"
 PLUGIN_ROOT = os.path.dirname(os.path.abspath(__file__))
 
 # --------------------------------------------------------------------------- #
@@ -975,6 +976,7 @@ class FishHome(Star):
             "steps": {"day": "", "used": 0, "last_ts": 0.0},
             "panel_seen": 0,
             "events": [],
+            "burst": [],
             "event_days": {},
             "day_index": 1,
             "day_started": "",
@@ -1120,7 +1122,7 @@ class FishHome(Star):
             self.state["offline_last_fetch"] = now
             if rows:
                 self.state["offline"] = rows[-count:]
-                self._life(f"你不在的时候他说了 {len(rows)} 句话，她翻到了。", "offline")
+                self._life(f"你不在的时候主人说了 {len(rows)} 句话，你翻到了。", "offline")
                 logger.info("[鱼的窝] 补看到 %d 条离线消息", len(rows))
             self._save_state()
         except Exception as e:
@@ -1804,7 +1806,8 @@ class FishHome(Star):
             "ts": now_ts(), "kind": "unlock", "gift": gid, "name": name, "source": source,
         })
         self.state["history"] = self.state["history"][-200:]
-        self._pending("unlock", f"她翻出了一份「{name}」（{source}），去鱼的窝里给她吧。", gid)
+        self._pending("unlock", f"她翻出了一份「{name}」（{source}），去鱼的窝里给她吧。", gid,
+                      text_self=f"你翻出了一份「{name}」（{source}），放在窝里等主人来拿。")
         self._wish_gain(3, f"解锁礼物：{name}")
         self._dbg("解锁礼物 %s（%s）", gid, source)
 
@@ -1893,7 +1896,8 @@ class FishHome(Star):
                 owned[oid] = now_ts()
                 newly.append(oid)
                 name = str(obj.get("name") or oid)
-                self._pending("furniture", f"她往房间里添了「{name}」，去看看。")
+                self._pending("furniture", f"她往房间里添了「{name}」，去看看。",
+                      text_self=f"你往房间里添了「{name}」，等主人来看。")
                 self.state.setdefault("history", []).append({
                     "ts": now_ts(), "kind": "furniture", "gift": oid, "name": name, "source": "达成成就",
                 })
@@ -2425,7 +2429,7 @@ class FishHome(Star):
                 await self.context.send_message(umo, MessageChain([Plain(line)]))
             except Exception as e:
                 logger.warning("[鱼的窝] 发「饿了」失败: %s", e)
-            self._life(f"她饿了，给你发了：{line}", "hunger")
+            self._life(f"你饿了，给主人发了：{line}", "hunger")
             self._save_state()
             return
 
@@ -2572,10 +2576,14 @@ class FishHome(Star):
         except Exception as e:
             logger.warning("[鱼的窝] 喂完主动说话失败: %s", e)
 
-    def _pending(self, kind: str, text: str, gift: str | None = None) -> None:
+    def _pending(self, kind: str, text: str, gift: str | None = None,
+                 text_self: str | None = None) -> None:
+        """text 给面板（对主人说话）；text_self 给她自己读（对她说话），
+        没备就交给 _to_self_perspective 现转。"""
         rows = list(self.state.get("pending") or [])
         rows.append({
             "kind": kind, "text": str(text), "gift": gift, "ts": now_ts(), "notified": False,
+            "text_self": str(text_self) if text_self else "",
         })
         self.state["pending"] = rows[-20:]
 
@@ -2752,9 +2760,82 @@ class FishHome(Star):
         self._favor_add(delta, reason)
         return delta
 
+    # 视角约定：面板和今日卡是「对主人说话」（你=主人、她=角色）；
+    # life_log 和注入只给模型（角色本人）读，必须是「对她说话」（你=角色、主人=主人）。
+    # 不能直接 replace("她","你")：那样"你找她说了23句"会变成"你找你说了23句"，
+    # 先换她再换你又会把新的"你"再换回"主人"。所以用占位符两步走。
+    _QUOTE_SPAN = None      # 「…」/“…” 段，延迟编译
+
+    @classmethod
+    def _quote_re(cls):
+        if cls._QUOTE_SPAN is None:
+            cls._QUOTE_SPAN = re.compile(r"[「“][^」”]*[」”]")
+        return cls._QUOTE_SPAN
+
+    def _to_self_perspective(self, s: str) -> str:
+        """把「对主人说话」的文案转成「对她说话」：你→主人、她→你。
+
+        引号里的内容是专名（成就名「她很开心」、回礼名「她留的灯」），
+        那里的「她」指的就是她本人，不能当第三人称代词换掉，所以先藏起来再转换。
+        """
+        t = str(s or "")
+        if not t:
+            return t
+        kept: list[str] = []
+
+        def _hide(m):
+            kept.append(m.group(0))
+            return "\x04%d\x05" % (len(kept) - 1)
+
+        t = self._quote_re().sub(_hide, t)
+        t = t.replace("你们", "\x01").replace("你", "\x02").replace("她", "\x03")
+        t = (t.replace("\x03", "你")
+               .replace("\x02", "主人")
+               .replace("\x01", "你们俩"))
+        for i, seg in enumerate(kept):
+            t = t.replace("\x04%d\x05" % i, seg)
+        return t
+
+    def _needs_perspective_fix(self, s: str) -> bool:
+        """引号外还留着「她」才算没写好；只在引号内出现的是专名，不动也不报警。"""
+        return "她" in self._quote_re().sub("", str(s or ""))
+
+    def _inject_level(self) -> str:
+        """注入精简度：lite（默认，只给核心）/ full（每轮给全量）。"""
+        v = str(self._cfg("notify.inject_level", "lite") or "lite").strip().lower()
+        return v if v in ("lite", "full") else "lite"
+
+    def _burst_push(self, text: str) -> None:
+        """记下被「等你说完」拦下的消息。
+
+        AstrBot 只在事件没被 stop 时才写会话历史，所以被拦下的那几条
+        原本会彻底消失在上下文里（线上反馈的「刚说过的事容易断片」）。
+        这里先存住，等真正回答的那轮补给她。"""
+        s = str(text or "").strip()
+        if not s:
+            return
+        rows = list(self.state.get("burst") or [])
+        rows.append({"ts": now_ts(), "text": s[:200]})
+        self.state["burst"] = rows[-8:]
+
+    def _burst_take(self, ttl: float = 600.0) -> list[str]:
+        """取走待补的消息并清空；超过 ttl 就不补了，免得翻旧账。"""
+        rows = list(self.state.get("burst") or [])
+        self.state["burst"] = []
+        now = now_ts()
+        return [str(r.get("text") or "").strip() for r in rows
+                if isinstance(r, dict)
+                and str(r.get("text") or "").strip()
+                and now - float(r.get("ts", 0) or 0) <= ttl]
+
     def _life(self, text: str, kind: str = "life") -> None:
         rows = list(self.state.get("life_log") or [])
-        rows.append({"ts": now_ts(), "kind": str(kind), "text": str(text)})
+        s = str(text)
+        if self._needs_perspective_fix(s):
+            # 兜底：以后新增调用点又写成面板口吻时，自动转 + 留话，别让混人称进模型
+            logger.warning("[鱼的窝] life_log 文案没按她的视角写，已自动转换: %s", s[:60])
+            s = self._to_self_perspective(s)
+        rows.append({"ts": now_ts(), "kind": str(kind), "text": s})
         self.state["life_log"] = rows[-60:]
 
     def _heart_inst(self):
@@ -2995,7 +3076,7 @@ class FishHome(Star):
                 if fired[i] and not (i < len(fed) and fed[i]):
                     fed[i] = True
                     self.state["hunger"] = plan
-                    self._life("你喂了她白米饭，这顿正好赶上。", "hunger")
+                    self._life("主人喂你吃了白米饭，这顿正好赶上。", "hunger")
                     break
         unlocked = list(self.state.get("unlocked_foods") or [])
         if fid not in unlocked:
@@ -3264,11 +3345,13 @@ class FishHome(Star):
         except Exception:
             brief = ""
         keep = str(card.get("keepsake") or "")[:50].rstrip("。；; ")
-        text = f"今天结算成一张卡：{card.get('headline')}"
+        # 卡面文案是写给主人看的（你=主人、她=角色），原样记进 life_log 会让她
+        # 把自己读成别人，所以整段转成她的视角再记。daily_cards 本身不动。
+        text = self._to_self_perspective(f"今天结算成一张卡：{card.get('headline')}")
         if brief:
-            text += f"。写着：{brief}"
+            text += f"。写着：{self._to_self_perspective(brief)}"
         if keep:
-            text += f"。留了一句：{keep}"
+            text += f"。留了一句：{self._to_self_perspective(keep)}"
         self._life(text, "card")
         self._save_state()
         logger.info("[鱼的窝] 今日卡生成 day=%s %s（%s）", card.get("day"), card.get("headline"), reason)
@@ -3308,7 +3391,7 @@ class FishHome(Star):
         line = str(item.get("line") or "")
         self._pending("late_night", f"她说：{line}")
         self.growth_record("night", topics=[str(item.get("tag") or "")], quote=line, source="breakthrough")
-        self._life("好感度当天刷满，她说了句从没说过的话", "late_night")
+        self._life("好感度当天刷满，你说了句从没说过的话", "late_night")
         self._save_state()
         self._push_late_event(line)
 
@@ -3581,23 +3664,27 @@ class FishHome(Star):
     def _activity_fact_line(self, act: dict) -> str:
         mins = int(act.get("mins", 0) or 0)
         label = str(act.get("label") or "")
+        # 这里只陈述事实，不写「可以说…／照实说…」这类许可式提示，也不给台词。
+        # 之前那句「还可以抱怨一句眼睛酸」会被模型当成每轮该完成的事，
+        # 结果每条回复结尾都在抱怨眼睛酸（线上反馈），而且用户在聊天里叫她别说也没用——
+        # 因为下一轮插件又教她说一遍。
         if act.get("replying"):
             if str(act.get("name") or "") != "phone":
                 if mins >= 1:
-                    return f"你刚才{label} {mins} 分钟，现在拿起手机在回对方消息。被问在干嘛两个都要说：'刚{label}，现在在回你消息。'"
-                return f"你刚{label}，现在正拿起手机回对方消息。被问在干嘛就说在回消息。"
+                    return f"你刚才{label} {mins} 分钟，现在拿起手机在回对方消息。"
+                return f"你刚{label}，现在正拿起手机回对方消息。"
             if mins < 1:
-                return "你刚拿起手机在回对方消息。被问在干嘛就说在回消息，别把回消息说成玩手机。"
-            return f"你拿起手机已经 {mins} 分钟了一直在回消息。被问在干嘛照实说：在跟他聊天。"
+                return "你刚拿起手机在回对方消息。"
+            return f"你拿起手机已经 {mins} 分钟，一直在回消息。"
         if act.get("just_stopped"):
             if mins < 1:
-                return f"你刚准备{label}，对方就来了，你把东西收了。被问起就说没干嘛。"
-            return f"你刚才{label} {mins} 分钟，因为对方来了才放下。被问起要承认，可以说'刚'在{label}。"
+                return f"你刚准备{label}，对方就来了，你把东西收了。"
+            return f"你刚才{label} {mins} 分钟，因为对方来了才放下。"
         if mins < 1:
-            return f"你刚开始{label}不到一分钟。被问在干嘛就说在发呆，别承认{label}。"
+            return f"你刚开始{label}不到一分钟。"
         if mins < 5:
-            return f"你现在正在{label}，已经 {mins} 分钟了。被问在干嘛要照实说。"
-        return f"你已经{label} {mins} 分钟了。被问在干嘛照实说，还可以抱怨一句眼睛酸。"
+            return f"你现在正在{label}，已经 {mins} 分钟。"
+        return f"你已经{label} {mins} 分钟。"
 
     # ---------------- 线索（signals）：抽取 / 存储 / 谓词 ----------------
 
@@ -3955,7 +4042,7 @@ class FishHome(Star):
 
     def _record_reject(self, what: str) -> None:
         """回避期拒收：不当没发生——记一笔，下封信素材。"""
-        self._life(f"主人想给「{what}」，她没接。", "reject")
+        self._life(f"主人想给「{what}」，你没接。", "reject")
         beats = list(self.state.get("pending_letter_beats") or [])
         mark = f"你给「{what}」那天，我没接"
         if mark not in beats:
@@ -4125,7 +4212,7 @@ class FishHome(Star):
                 "evidence": "", "cond": {}, "made_ts": now, "done_ts": now,
                 "hidden": True,
             })
-            self._life("她在本子上多写了一页，没给人看。", "ai_note")
+            self._life("你在本子上多写了一页，没给主人看。", "ai_note")
             changed = True
         for e in ai:
             if not isinstance(e, dict) or e.get("done_ts"):
@@ -4134,7 +4221,7 @@ class FishHome(Star):
             if cond and self._eval_cond(cond, stats):
                 e["done_ts"] = now
                 self._wish_gain(6.0, f"她自己的成就：{e.get('title')}")
-                self._life(f"她自己想出来的成就达成了：「{e.get('title')}」。", "ai_note")
+                self._life(f"你自己想出来的成就达成了：「{e.get('title')}」。", "ai_note")
                 changed = True
         target = 3
         if len(ai) >= 3 and all(isinstance(e, dict) and e.get("done_ts") for e in ai):
@@ -4302,7 +4389,7 @@ class FishHome(Star):
                             "read": False, "id": f"L{int(now)}"})
             self.state["letters"] = letters[-60:]
             self.state["pending_letter_beats"] = []
-            self._life(f"她写了一封信（{kind}）。", "letter")
+            self._life(f"你写了一封信（{kind}）。", "letter")
             self.growth_record("care", quote=f"手写信（{'加急' if kind == 'urgent' else '例行'}）", source="self")
             self._save_state()
             umo = self._post_feed_umo()
@@ -4404,7 +4491,7 @@ class FishHome(Star):
                 "line": random.choice(lines) if lines else "……给你。",
             })
             hg["waiting"] = hg["waiting"][-10:]
-            self._life(f"她把「{name}」藏在了身后，想找个合适的时机给你。", "her_gift")
+            self._life(f"你把「{name}」藏在了身后，想找个合适的时机给主人。", "her_gift")
             self.growth_record("reverse", quote=f"{name}｜里程碑回礼", source="self")
         if newly:
             self._save_state()
@@ -4453,7 +4540,7 @@ class FishHome(Star):
             })
             hg["waiting"] = hg["waiting"][-10:]
             cd[tag] = now
-            self._life(f"他说「{ev[:30]}」，她把「{g.get('name')}」留了下来，明天找机会给他。", "signal_gift")
+            self._life(f"主人说「{ev[:30]}」，你把「{g.get('name')}」留了下来，明天找机会给他。", "signal_gift")
             self.growth_record("reverse", quote=f"{g.get('name')}｜因为{SIGNAL_TAG_CN.get(tag, tag)}", source="self")
             self._save_state()
             logger.info("[鱼的窝] 信号回礼入队: %s(%s)", g.get("id"), tag)
@@ -4502,7 +4589,7 @@ class FishHome(Star):
                     again.pop("taken", None)
                     waiting.append(again)
                 missed.append({"id": gid, "name": name, "ts": now})
-                self._life(f"她把「{name}」先收回去了，说等你想收的时候再问她要。", "her_gift_back")
+                self._life(f"你把「{name}」先收回去了，想着主人哪天想收再问你要。", "her_gift_back")
                 self._pending("her_gift_back", f"她上次想给你的「{name}」你没接，她先收回去放着。")
             hg["missed"] = missed[-30:]
             hg["waiting"] = waiting[-10:]
@@ -4581,6 +4668,32 @@ class FishHome(Star):
                 "teased": teased,
                 "progress": round(float(prog), 4),
                 "conditions": leafs,
+            })
+        # 信号回礼没有 cond（不是「差一点解锁」，是「还没发生」），所以只在领过之后上板，
+        # 领过就必须留痕迹——否则她给了东西，收藏板和墙上货架却什么都不显示。
+        for g in self.signal_gifts:
+            sid = str(g.get("id") or "")
+            if sid not in hg["claimed"]:
+                continue
+            rec = next((p for p in (hg.get("pending") or [])
+                        if isinstance(p, dict) and str(p.get("id") or "") == sid), {})
+            tag = str(rec.get("tag") or "")
+            rows.append({
+                "id": sid,
+                "name": str(g.get("name") or sid),
+                "icon": str(g.get("icon") or ""),
+                "rarity": str(g.get("rarity") or "common"),
+                "hint": f"因为{SIGNAL_TAG_CN.get(tag, '你最近说过的话')}",
+                "line": str(rec.get("line") or g.get("line") or ""),
+                "done": True,
+                "claimed": True,
+                "ready": False,
+                "ts": float(hg["claimed"].get(sid) or 0),
+                "hidden": False,
+                "teased": True,
+                "progress": 1.0,
+                "conditions": [],
+                "source": "signal",
             })
         pending = [p for p in hg["pending"] if isinstance(p, dict) and not p.get("taken")]
         head = pending[0] if pending else None
@@ -5993,18 +6106,21 @@ class FishHome(Star):
     async def on_waiting_llm(self, event: AstrMessageEvent) -> None:
         """等你说完：你连着发好几条，她只在你说完之后答一次。
 
-        默认关着——它会拦掉一部分请求，万一判断出错就是"她不回我了"。
-        开之前先确认延迟能接受：设置里 chat.wait_done = true。"""
+        设置里 chat.wait_done 可以关掉（关掉后每条单独答）。
+        注意：被拦下的那几条不会丢——先记进 state["burst"]，
+        真正回答的那轮作为非 temp 内容补给她，并随之写进会话历史。"""
         try:
             if False:
                 return
             if not self._is_owner(event):
                 return
+            if not bool(self._cfg("chat.wait_done", True)):
+                return          # 关掉了：每条都单独回答，不拦
             try:
-                wait = 4.0
-                maxn = 8
+                wait = max(1.0, float(self._cfg("chat.wait_seconds", 4) or 4))
             except Exception:
-                wait, maxn = 5.0, 8
+                wait = 4.0
+            maxn = 8
             # 连续拦太多次就先放行一次，免得把对话彻底堵死
             if int(getattr(self, "_stops", 0) or 0) >= 6:
                 self._stops = 0
@@ -6024,6 +6140,9 @@ class FishHome(Star):
             if newer and fresh:
                 self.state["typing_ts"] = 0
                 self._stops = int(getattr(self, "_stops", 0) or 0) + 1
+                # 拦之前先把这条存住：事件被 stop 后 AstrBot 不会把这轮写进会话历史，
+                # 不存就等于她从来没看见过（这就是"断片"的来源）。
+                self._burst_push(getattr(event, "message_str", "") or "")
                 try:
                     event.stop_event()
                 except Exception:
@@ -6066,11 +6185,12 @@ class FishHome(Star):
             meters = self.state.get("meters") or {}
             levels = self.state.get("meter_levels") or {}
             owned = [o for o in self._furniture_payload() if o.get("unlocked")]
+            lite = self._inject_level() == "lite"
             lines = ["", f"## {name}这边刚发生的事（内部事实，别照抄，别提面板/系统/插件）"]
             life_rows = [
                 r for r in (self.state.get("life_log") or [])
                 if isinstance(r, dict) and str(r.get("text") or "").strip()
-            ][-4:]
+            ][-2 if lite else 4:]
             if life_rows:
                 for row in life_rows:
                     lines.append(f"- {_rel(row.get('ts'))}：{row.get('text')}")
@@ -6078,29 +6198,41 @@ class FishHome(Star):
             if act:
                 lines.append(f"- 你正在做的事：{self._activity_fact_line(act)}")
             for p in pending[:2]:
-                # 面板里是第三人称（她），塞进你自己的上下文时改成第二人称
-                text = str(p.get("text") or "").replace("她", "你")
-                lines.append(f"- {text}")
+                # 面板那份是「对主人说话」的第三人称；给她读必须换成她的视角。
+                # 优先用写入时备好的 text_self，老存档没有就按规则转一次
+                # （不再用 replace("她","你")，那会造出"你记得给你打折"这种反转）。
+                text = str(p.get("text_self") or "").strip()
+                if not text:
+                    text = self._to_self_perspective(str(p.get("text") or ""))
+                if text:
+                    lines.append(f"- {text}")
             if daily_hint:
                 lines.append(f"- 你今天想要：{wdef.get('text')}（{wdef.get('hint')}）")
-            if owned:
+            if owned and not lite:
+                # 房间清单每轮都一样，lite 下不重复给；家具变化会体现在 life_log 里
                 lines.append(f"- 你房间里现在有：{'、'.join(o['name'] for o in owned)}")
-            lines.append(
-                f"- 你现在的进度：亲密度 {fmt_num(float(meters.get('intimacy', 0) or 0))}"
-                f"/{int(levels.get('intimacy', 0) or 0)}层，喜悦 {fmt_num(float(meters.get('joy', 0) or 0))}"
-                f"/{int(levels.get('joy', 0) or 0)}层"
-            )
-            lines.append(f"用{name}自己的语气，最多自然带一句，别复述数字、别念清单。")
+            if not lite:
+                # 这两个数字她每轮看一遍也说不出什么，lite 下去掉
+                lines.append(
+                    f"- 你现在的进度：亲密度 {fmt_num(float(meters.get('intimacy', 0) or 0))}"
+                    f"/{int(levels.get('intimacy', 0) or 0)}层，喜悦 {fmt_num(float(meters.get('joy', 0) or 0))}"
+                    f"/{int(levels.get('joy', 0) or 0)}层"
+                )
+            if lite:
+                lines.append(f"用{name}自己的语气说。上面这些不用每条都提，没人问就别报。")
+            else:
+                lines.append(
+                    f"用{name}自己的语气说话。上面这些是你自己的状态，不是每条回复都要提的内容："
+                    f"没人问就别报在干嘛、别报余额、别报数字；同一件事一次对话里别说两遍。")
             band = self._band()
             if band == "shut":
                 lines.append("- 你现在在躲着对方（回避期）。这轮对话你只回很短的话（一个字到半句），不回礼物不接吃的；"
                              "对方如果真诚来哄（敲门/纸条/热水/软话），允许你松一点点，但一次哄不好。别解释规则，别提到面板。")
             elif band == "sulk":
                 lines.append("- 你在赌气，但没不理人：话可以短、可以阴阳一下，最后还是会回应。")
-            amb_act = self._ambient_now(now_ts())
-            if amb_act.get("name"):
-                lines.append(f"- 被问\"在干嘛\"时照实说：你正在{self.ACTIVITY_LABELS.get(str(amb_act['name']), str(amb_act['name']))}，"
-                             f"已经 {int(amb_act.get('mins', 0) or 0)} 分钟。")
+            # 注意：不要再单独注入一条「被问在干嘛时照实说」。上面的 act（_activity_fact）
+            # 内部就是读 _ambient_now，同一条事实注入两遍会让模型每句结尾都提它
+            # （线上反馈：「捧着手机，眼睛酸」每句重复，怎么叫她别说了都没用）。
             # 状态摘要：让她“知道”面板上的事（用她自己的口吻说，不报数字）
             try:
                 _fav = self._favor()
@@ -6109,17 +6241,20 @@ class FishHome(Star):
                 _mode_cn = {"wronged": "有点委屈", "angry": "在生气", "afraid": "有点怕你",
                             "shut": "躲起来不想说话"}.get(_mode, "")
                 _tier = _mode_cn or ("正常" if _fav >= 10 else ("已经很小很小了" if _fav >= 0 else "躲起来了"))
-                _bits = [f"你对他的好感大概是{_tier}", f"他手上的余额约 {int(_bal)} 块"]
+                _bits = [f"你对他的好感大概是{_tier}"]
+                if not lite:
+                    _bits.append(f"他手上的余额约 {int(_bal)} 块")
+                _lite_only_tier = lite
                 _diy = list(self.state.get("diy_log") or [])
-                if _diy:
+                if _diy and not lite:
                     _l = _diy[-1]
                     _bits.append(f"他上次亲手给你做的是「{str(_l.get('raw') or '')[:20]}」")
                 _unread = len([x for x in (self.state.get("letters") or []) if isinstance(x, dict) and not x.get("read")])
-                if _unread:
+                if _unread and not lite:
                     _bits.append(f"你有 {_unread} 封信还没被读过")
                 _away = self.state.get("away") or {}
                 _ah = float(_away.get("hours", 0) or 0)
-                if _ah >= 1:
+                if _ah >= 1 and not lite:
                     if _ah >= 72:
                         _bits.append(f"他有 {int(_ah / 24)} 天没来了，你等得有点久")
                     elif _ah >= 24:
@@ -6128,7 +6263,7 @@ class FishHome(Star):
                         _bits.append(f"他走了 {int(_ah)} 个小时才回来")
                     else:
                         _bits.append(f"他刚离开了 {int(_ah)} 个小时")
-                lines.append("- 你现在知道的（自然地说，别报数字）： " + " · ".join(_bits))
+                lines.append("- 这些你心里有数就行，不用说出来，更别每条都提： " + " · ".join(_bits))
                 # 离线那会儿你说的话：她上线后补看到了，可以自然接上
                 _off = [x for x in (self.state.get("offline") or []) if isinstance(x, dict)]
                 if _off:
@@ -6143,7 +6278,37 @@ class FishHome(Star):
             if parts is None:
                 parts = []
                 req.extra_user_content_parts = parts
-            parts.append(TextPart(text="\n".join(lines)).mark_as_temp())
+            # 内容跟上一次注入完全一样就不重复给（省每轮的请求 token，
+            # 也少给模型一次"照着念"的机会）；超过 30 分钟强制再给一次，
+            # 免得状态早就变了她却一直没看到。
+            _block = "\n".join(lines)
+            # 签名按"语义"算，不能直接 hash 渲染文本：
+            # life_log 行首是相对时间（5 分钟前 → 10 分钟前），每轮都变，
+            # 直接 hash 的话去重永远不会命中，等于白写。
+            _norm = []
+            for _l in lines:
+                _l = re.sub(r"^- [^：\n]{1,10}：", "- ", _l)          # 去掉相对时间前缀
+                _l = re.sub(r"(已经|了)\s*\d+\s*分钟", r"\1 N 分钟", _l)   # 分钟归并成档
+                _l = re.sub(r"\d+\s*(小时|天)", r"N\1", _l)
+                _l = re.sub(r"\d+", "N", _l)                          # 其余数字归并
+                _norm.append(_l)
+            _sig = hashlib.md5("\n".join(_norm).encode("utf-8")).hexdigest()
+            _old_ts = float(self.state.get("inject_sig_ts", 0) or 0)
+            _same = str(self.state.get("inject_sig") or "") == _sig
+            if (not _same) or (now_ts() - _old_ts > 1800.0):
+                parts.append(TextPart(text=_block).mark_as_temp())
+                self.state["inject_sig"] = _sig
+                self.state["inject_sig_ts"] = now_ts()
+            # 被「等你说完」略过的几条：这里补成**非 temp** 内容——
+            # 这轮模型看得到，而且会随用户消息一起落进会话历史，之后也记得。
+            try:
+                _missed = self._burst_take()
+            except Exception:
+                _missed = []
+            if _missed:
+                _mt = "；".join(f"「{m[:60]}」" for m in _missed[-6:])
+                parts.append(TextPart(
+                    text=f"\n（他刚才连着还说了这些，你一条都还没回，这轮一起接住：{_mt}）"))
             for p in pending:
                 p["notified"] = True
             if daily_hint:

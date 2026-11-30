@@ -85,6 +85,25 @@
             }
         }
     },
+    "chat": {
+        "type": "object",
+        "description": "连发与等待",
+        "items": {
+            "wait_done": {
+                "type": "bool",
+                "description": "启用",
+                "default": true,
+                "hint": "关掉后每条消息都单独回答。开着时她等你说完再答一次；被略过的那几条不会丢——会在回答那轮一起补给她，并写进会话历史。"
+            },
+            "wait_seconds": {
+                "type": "int",
+                "description": "等你说完的等待秒数",
+                "default": 4,
+                "hint": "这段时间内没有新消息，她才开始回。调太小会答在你说完之前，太大会显得慢。"
+            }
+        },
+        "hint": "连发几条只答最后一次（旧版没有开关，v0.2.6 起可关）"
+    },
     "notify": {
         "type": "object",
         "description": "聊天里的提示",
@@ -94,6 +113,12 @@
                 "description": "启用",
                 "default": true,
                 "hint": "只在主人下一次聊天时注入一次，不刷屏。　新礼物/今日心愿让她在聊天里自然提一句"
+            },
+            "inject_level": {
+                "type": "string",
+                "description": "注入精简度",
+                "default": "lite",
+                "hint": "lite（默认）只给核心内容，且内容跟上次一样的那轮不再重复注入；full 每轮给全量（含进度数字、房间清单、余额）。　有人反馈「每段话都描述一遍现在的状态、还占上下文」，这里省的就是那部分。"
             }
         },
         "hint": "新礼物/心愿顺口提一句"
