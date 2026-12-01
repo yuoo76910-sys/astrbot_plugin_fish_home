@@ -43,7 +43,7 @@ from astrbot.core.agent.message import TextPart
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
 PLUGIN_NAME = "astrbot_plugin_fish_home"
-VERSION = "0.2.7"
+VERSION = "0.2.8"
 PLUGIN_ROOT = os.path.dirname(os.path.abspath(__file__))
 
 # --------------------------------------------------------------------------- #
